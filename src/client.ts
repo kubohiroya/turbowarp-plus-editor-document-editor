@@ -545,13 +545,41 @@ export function mountYamlEditor({
     previewPending = false;
     blockPreview.replaceChildren();
   }
+  /**
+   * Playback moves actors after capture, which the owner reports as a changed project. Then try once
+   * more from a new baseline, but only while the document is still the one on screen.
+   */
+  async function withCurrentProject<T>(owner: DocumentAdapter, run: (snapshot: DocumentSnapshot) => Promise<T>, shown?: PreviewReady | null): Promise<T> {
+    const previous = snapshot!;
+    try {
+      return await run(previous);
+    } catch (cause) {
+      if (
+        typeof cause !== "object" || cause === null || !("code" in cause) || cause.code !== "PROJECT_CONFLICT" ||
+        adapter !== owner || snapshot !== previous
+      ) throw cause;
+      const next = owner.capture();
+      if (next.source !== previous.source || next.sourceName !== previous.sourceName)
+        throw new Error(text.sourceChanged);
+      if (shown && (metadata()?.activeRepresentation || "source") !== "source") {
+        // The blocks themselves may have been edited: save only what the preview showed.
+        const model = await owner.previewRepresentation?.(next, { kind: shown.kind });
+        if (model?.source !== shown.source) throw new Error(text.sourceChanged);
+        if (adapter !== owner || snapshot !== previous) throw cause;
+      }
+      if (previewAttempt?.snapshot === previous) previewAttempt.snapshot = next;
+      if (previewReady?.snapshot === previous) previewReady.snapshot = next;
+      snapshot = next;
+      return run(next);
+    }
+  }
   async function loadPreview() {
     if (!adapter || !snapshot) return;
     const generation = epoch,
       owner = adapter,
-      baseline = snapshot!,
       kind = selectedRepresentation,
       token = ++previewGeneration;
+    let baseline = snapshot!;
     if (!kind) return;
     previewAbort?.abort();
     const controller = new AbortController();
@@ -583,7 +611,12 @@ export function mountYamlEditor({
           kind === "source" && draft !== null
             ? { kind, source: draft! }
             : typeof owner.previewRepresentation === "function"
-              ? await owner.previewRepresentation(baseline!, { kind })
+              ? kind === "source"
+                ? await owner.previewRepresentation(baseline!, { kind })
+                : await withCurrentProject(owner, (renewed) => {
+                    baseline = renewed;
+                    return owner.previewRepresentation!(renewed, { kind });
+                  })
               : kind === "source" &&
                   (metadata()?.activeRepresentation || "source") === "source"
                 ? { kind, source: baseline.source }
@@ -1456,7 +1489,8 @@ export function mountYamlEditor({
       return;
     }
     try {
-      const prepared = await owner.prepareRepresentation!(snapshot!, requested);
+      const prepared = await withCurrentProject(owner, (renewed) =>
+        owner.prepareRepresentation!(renewed, requested), previewReady);
       if (!current(generation, owner)) return;
       const capability = formatOptions().get(selectedRepresentation!);
       const latestBatch = batch && projectConversion();
@@ -1608,10 +1642,10 @@ export function mountYamlEditor({
             typeof owner.commitRepresentation !== "function"
           )
             throw new Error(text.validationUnavailable);
-          const prepared = await owner.prepareRepresentation!(snapshot!, {
+          const prepared = await withCurrentProject(owner, (renewed) => owner.prepareRepresentation!(renewed, {
             kind: active,
             direction: "from-source",
-          });
+          }), previewReady);
           if (!current(generation, owner)) return;
           commitLocked = true;
           converting = true;
