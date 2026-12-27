@@ -5,6 +5,7 @@ export type {ExternalEditorPort} from './types.ts';
 export {createExternalEditorFetch} from './external-editor.ts';
 export type {SearchableYamlDocument, YamlPreviewRange} from './types.ts';
 import {mountYamlEditor} from './client.ts';
+export {documentEditEvent} from './client.ts';
 import {documentEditorStyles} from './styles.ts';
 export {documentEditorStyles};
 export {registerDocumentSourceRootHatShape} from '@kubohiroya/turbowarp-document-data/document-source';

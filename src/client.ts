@@ -183,6 +183,12 @@ const messages = {
 };
 
 let nextPanelId = 0;
+/**
+ * Dispatched on the panel element a host passed to a document panel. `draft` tells that the panel holds
+ * edits that are not in the project yet, and `applied` that they have just been put into the project.
+ * `turbowarp-plus-editor-code-views/dockview-unsaved` listens for the same name to mark the tab.
+ */
+export const documentEditEvent = "tw-plus-document-edit-state";
 type PanelMount = {element: HTMLElement; close(): void; externalFile?: boolean};
 type YamlPreviewRequest = {range: YamlPreviewRange; replacement?: {source: string; text: string}};
 
@@ -750,8 +756,12 @@ export function mountYamlEditor({
     render();
     [...tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => tab.dataset.kind === kind)?.focus();
   }
+  function reportEditState(draft: boolean, applied: boolean) {
+    docked?.element.dispatchEvent(new win.CustomEvent(documentEditEvent, {detail: {draft, applied}}));
+  }
   function render() {
     if (disposed) return;
+    reportEditState(hasWork(), false);
     const focusedTab = tablist.contains(doc.activeElement)
       ? (doc.activeElement as HTMLElement | null)?.dataset.kind
       : null;
@@ -1026,6 +1036,8 @@ export function mountYamlEditor({
     else restoreFocus();
   }
   function finishSaved() {
+    // An external file is saved to itself, so the project has nothing new to save.
+    if (!externalFile && hasWork()) reportEditState(false, true);
     if (externalFile && !closing) {
       capture();
       showStatus(japanese ? "元のYAMLファイルに保存しました。" : "Saved to the original YAML file.");

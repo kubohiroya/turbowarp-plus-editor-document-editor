@@ -2035,3 +2035,25 @@ test("a playback conflict during raw source preview keeps the captured text edit
     assert.equal(await preview.inputValue(), await page.evaluate(() => window.fixture.docs["notes:one"]));
   } finally { await page.close(); }
 });
+
+test("a docked document reports its edits, and what it put into the project, to the panel element", async () => {
+  const page = await browser.newPage();
+  try {
+    await readyPage(page);
+    await page.evaluate(async () => {
+      await window.fixture.mountDocked();
+      const states: unknown[] = window.fixture.editStates = [];
+      document.querySelector(".twpe-yaml-window")!.parentElement!.addEventListener("tw-plus-document-edit-state",
+        (event) => states.push((event as CustomEvent).detail));
+    });
+    const last = () => page.evaluate(() => window.fixture.editStates.at(-1));
+    await page.locator(".twpe-yaml-source-preview textarea").fill("title: edited\n");
+    await page.waitForFunction(() => window.fixture.editStates.at(-1)?.draft === true);
+    assert.deepEqual(await last(), {draft: true, applied: false});
+    await page.locator(".twpe-yaml-save").click();
+    await page.waitForFunction(() => window.fixture.editStates.some((state: {applied: boolean}) => state.applied));
+    assert.deepEqual(await page.evaluate(() => window.fixture.editStates.find((state: {applied: boolean}) => state.applied)),
+      {draft: false, applied: true});
+    assert.equal((await last()).draft, false);
+  } finally { await page.close(); }
+});
