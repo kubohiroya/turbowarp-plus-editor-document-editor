@@ -128,8 +128,38 @@ test('native preview stays invisible until layout completes and cancelled render
                 try {
                     const complete = await render(false);
                     const cancelled = await render(true);
+                    // One long script: drawing it must not register again every block already connected below each new one.
+                    const size = 400, index = B.ConnectionDB.prototype, add = index.addConnection;
+                    let additions = 0;
+                    index.addConnection = function (this: HostObject, ...args: unknown[]) {
+                        additions++;
+                        return add.apply(this, args);
+                    };
+                    let chain;
+                    try {
+                        const handle = await renderBlockPreview({
+                            container, getScratch: () => ({gui: {getBlockly: async () => B}}), vm: {},
+                            model: {
+                                source: '', rootIds: ['row0'],
+                                blockDefinitions: [{opcode: 'fixture_row', text: 'row [VALUE]', blockType: 'command',
+                                    arguments: {VALUE: {type: 'string'}}}, ...model.blockDefinitions],
+                                blocks: Object.fromEntries(Array.from({length: size}, (_, index) => [[`row${index}`, {
+                                    opcode: 'fixture_row', fields: {}, inputs: {VALUE: [2, `value${index}`]},
+                                    next: index + 1 < size ? `row${index + 1}` : null
+                                }], [`value${index}`, {opcode: 'fixture_text', fields: {}, inputs: {}, next: null}]]).flat())
+                            }
+                        });
+                        const surface = container.querySelector<HTMLElement>('[data-twpe-block-preview]')!;
+                        const rows: {top: number; height: number; value: string}[] = [];
+                        for (let block = B.Workspace.getById(surface.dataset.workspaceId).getTopBlocks(false)[0]; block; block = block.getNextBlock()) {
+                            const box = block.svgPath_.getBoundingClientRect();
+                            rows.push({top: box.top, height: box.height, value: block.getInputTargetBlock('VALUE').id.replace(/^.*_/, '')});
+                        }
+                        chain = {rows, additions, painted: getComputedStyle(surface).contentVisibility};
+                        handle.dispose();
+                    } finally { index.addConnection = add; }
                     return {
-                        complete, cancelled, mainUnchanged: B.getMainWorkspace() === main,
+                        complete, cancelled, chain, mainUnchanged: B.getMainWorkspace() === main,
                         definitionsUnchanged: JSON.stringify(Object.keys(B.Blocks).sort()) ===
                             JSON.stringify(originalDefinitions)
                     };
@@ -149,6 +179,14 @@ test('native preview stays invisible until layout completes and cancelled render
             assert(result.cancelled.frames.length > 0);
             assert.deepEqual(result.cancelled.frames.filter(frame => frame.visible), []);
             assert.equal(result.cancelled.remaining, 0);
+            const {rows, additions, painted} = result.chain;
+            assert.equal(painted, 'visible', 'The browser paints the completed workspace.');
+            assert.deepEqual(rows.map(row => row.value), Array.from({length: 400}, (_, index) => `value${index}`));
+            for (let index = 1; index < rows.length; index++) {
+                assert(rows[index].top > rows[index - 1].top && rows[index].top <= rows[index - 1].top + rows[index - 1].height + 1,
+                    `Row ${index} must follow the row above it.`);
+            }
+            assert(additions < 20 * rows.length, `The work must grow with the blocks, not with their square: ${additions} registrations.`);
             assert(result.mainUnchanged);
             assert(result.definitionsUnchanged);
             assert.deepEqual(errors, []);
