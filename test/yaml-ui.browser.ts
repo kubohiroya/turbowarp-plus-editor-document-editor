@@ -2084,3 +2084,17 @@ test("a docked document reports its edits, and what it put into the project, to 
     assert.equal((await last()).draft, false);
   } finally { await page.close(); }
 });
+
+test("a docked editor tells its host whether it holds a draft", async () => {
+  const page = await browser.newPage();
+  try {
+    await readyPage(page);
+    await page.evaluate(() => window.fixture.mountDocked());
+    const dirty = () => page.evaluate(() => window.ui.isDirty());
+    assert.equal(await dirty(), false);
+    await page.locator(".twpe-yaml-source-preview textarea").fill("title: draft\n");
+    assert.equal(await dirty(), true);
+    await page.locator(".twpe-yaml-save").click();
+    await page.waitForFunction(() => !window.ui.isDirty());
+  } finally { await page.close(); }
+});

@@ -108,6 +108,7 @@ export function createExternalYamlMenuAction({vm, port, locale, openPanel, docum
                     void editor.open(reference);
                     return {
                         requestClose: editor.requestClose,
+                        isDirty: editor.isDirty,
                         dispose() {
                             editor.dispose();
                             registry.dispose();
