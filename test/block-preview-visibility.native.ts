@@ -76,14 +76,17 @@ test('native preview stays invisible until layout completes and cancelled render
                 const ids = Array.from({length: 96}, (_, index) => 'previewRow' + index);
                 const model = {
                     source: 'A large native preview', rootIds: ids,
-                    blockDefinitions: [{opcode: 'fixture_text', text: 'native preview', blockType: 'reporter'}],
-                    blocks: Object.fromEntries(ids.map(id => [id, {
-                        opcode: 'fixture_text', fields: {}, inputs: {}, next: null
-                    }]))
+                    blockDefinitions: [{opcode: 'fixture_text', text: 'native preview', blockType: 'reporter'},
+                        {opcode: 'fixture_step', text: 'step', blockType: 'command'}],
+                    // Long enough that the renderer must yield many times, however fast the computer is.
+                    blocks: Object.fromEntries(ids.flatMap(id => Array.from({length: 40}, (_, index) => [
+                        index ? `${id}_${index}` : id,
+                        {opcode: 'fixture_step', fields: {}, inputs: {}, next: index < 39 ? `${id}_${index + 1}` : null}
+                    ])))
                 };
                 const visible = (element: HTMLElement) => {
                     const css = getComputedStyle(element);
-                    return css.visibility === 'visible' && css.display !== 'none' &&
+                    return css.opacity === '1' && css.contentVisibility === 'visible' && css.visibility === 'visible' && css.display !== 'none' &&
                         element.getBoundingClientRect().width > 0;
                 };
                 async function render(cancel: boolean) {
@@ -130,7 +133,13 @@ test('native preview stays invisible until layout completes and cancelled render
                     const cancelled = await render(true);
                     // One long script: drawing it must not register again every block already connected below each new one.
                     const size = 400, index = B.ConnectionDB.prototype, add = index.addConnection;
-                    let additions = 0;
+                    let additions = 0, yields = 0;
+                    const setTimer = window.setTimeout;
+                    window.setTimeout = ((...args: Parameters<typeof setTimer>) => {
+                        if (args[1] === 0) yields++;
+                        return setTimer(...args);
+                    }) as typeof setTimer;
+                    const started = performance.now();
                     index.addConnection = function (this: HostObject, ...args: unknown[]) {
                         additions++;
                         return add.apply(this, args);
@@ -155,9 +164,9 @@ test('native preview stays invisible until layout completes and cancelled render
                             const box = block.svgPath_.getBoundingClientRect();
                             rows.push({top: box.top, height: box.height, value: block.getInputTargetBlock('VALUE').id.replace(/^.*_/, '')});
                         }
-                        chain = {rows, additions, painted: getComputedStyle(surface).contentVisibility};
+                        chain = {rows, yields, elapsed: performance.now() - started, additions, painted: getComputedStyle(surface).contentVisibility};
                         handle.dispose();
-                    } finally { index.addConnection = add; }
+                    } finally { index.addConnection = add; window.setTimeout = setTimer; }
                     return {
                         complete, cancelled, chain, mainUnchanged: B.getMainWorkspace() === main,
                         definitionsUnchanged: JSON.stringify(Object.keys(B.Blocks).sort()) ===
@@ -179,7 +188,7 @@ test('native preview stays invisible until layout completes and cancelled render
             assert(result.cancelled.frames.length > 0);
             assert.deepEqual(result.cancelled.frames.filter(frame => frame.visible), []);
             assert.equal(result.cancelled.remaining, 0);
-            const {rows, additions, painted} = result.chain;
+            const {rows, yields, elapsed, additions, painted} = result.chain;
             assert.equal(painted, 'visible', 'The browser paints the completed workspace.');
             assert.deepEqual(rows.map(row => row.value), Array.from({length: 400}, (_, index) => `value${index}`));
             for (let index = 1; index < rows.length; index++) {
@@ -187,6 +196,7 @@ test('native preview stays invisible until layout completes and cancelled render
                     `Row ${index} must follow the row above it.`);
             }
             assert(additions < 20 * rows.length, `The work must grow with the blocks, not with their square: ${additions} registrations.`);
+            assert(yields <= elapsed / 40, `Each yield draws a frame of the Editor, so work for a while between them: ${yields} in ${elapsed} ms.`);
             assert(result.mainUnchanged);
             assert(result.definitionsUnchanged);
             assert.deepEqual(errors, []);
