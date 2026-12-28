@@ -92,9 +92,10 @@ export async function renderBlockPreview({container, model, getScratch, vm, sign
     const number = ++serial, prefix = `twpe_preview_${number}_`;
     const surface = doc.createElement('div');
     surface.className = 'twpe-yaml-block-surface';
-    // Keep layout measurable without painting intermediate, disconnected blocks between chunks. Hidden blocks would
-    // still be laid out and prepared for painting at every yield, so the browser also skips the contents until the end.
-    surface.style.cssText = 'position:relative;width:100%;height:100%;min-width:180px;background:white;visibility:hidden;content-visibility:hidden;';
+    // Keep layout measurable without painting intermediate, disconnected blocks between chunks. The browser skips the
+    // contents until the end, so it does not lay them out at every yield. Neither property is inherited: revealing the
+    // surface does not style thousands of blocks a second time, as `visibility` would.
+    surface.style.cssText = 'position:relative;width:100%;height:100%;min-width:180px;background:white;opacity:0;content-visibility:hidden;';
     surface.dataset.twpeBlockPreview = String(number);
     const summary = doc.createElement('pre');
     summary.className = 'twpe-yaml-preview-accessible';
@@ -119,14 +120,16 @@ export async function renderBlockPreview({container, model, getScratch, vm, sign
         }
         surface.remove(); summary.remove();
     };
-    let steps = 0;
+    // Every yield lets the browser draw a frame of the whole Editor, so yield by elapsed time, not by block.
+    let resumed = win.performance.now();
     const yieldToEditor = async () => {
+        if (win.performance.now() - resumed < 40) return;
         B.Events.enable();
         try {
             restoreMain();
             await new Promise<void>(resolve => win.setTimeout(resolve, 0));
             cancelled();
-        } finally { B.Events.disable(); }
+        } finally { B.Events.disable(); resumed = win.performance.now(); }
     };
     B.Events.disable();
     try {
@@ -140,7 +143,7 @@ export async function renderBlockPreview({container, model, getScratch, vm, sign
         surface.dataset.workspaceId = workspace!.id;
         workspace!.markFocused = restoreMain;
         for (const [id, data] of entries) {
-            if (++steps % 25 === 0) await yieldToEditor();
+            await yieldToEditor();
             if (!record(data) || typeof data.opcode !== 'string') fail(`Invalid preview block ${id}.`);
             let type = data.opcode;
             if (declarations.has(type) || !B.Blocks[type]) {
@@ -183,7 +186,7 @@ export async function renderBlockPreview({container, model, getScratch, vm, sign
             return node;
         }
         for (const [, block, data] of made) {
-            if (++steps % 25 === 0) await yieldToEditor();
+            await yieldToEditor();
             if (data.mutation && typeof block.domToMutation === 'function') block.domToMutation(mutationNode(data.mutation));
             setFields(block, data.fields);
             if (data.shadow) block.setShadow(true);
@@ -206,7 +209,7 @@ export async function renderBlockPreview({container, model, getScratch, vm, sign
             fail('Invalid preview input connection.');
         }
         async function connect(id: string) {
-            if (++steps % 25 === 0) await yieldToEditor();
+            await yieldToEditor();
             if (visiting.has(id) || visited.has(id)) fail('The preview graph is cyclic or shared.');
             const data = model.blocks[id], block = byId.get(id);
             if (!block || !record(data)) fail('A referenced preview block is missing.');
@@ -236,11 +239,11 @@ export async function renderBlockPreview({container, model, getScratch, vm, sign
             root.setConnectionsHidden?.(true);
             const blocks: HostObject[] = root.getDescendants(false).reverse();
             for (const block of blocks) {
-                if (++steps % 25 === 0) await yieldToEditor();
+                await yieldToEditor();
                 block.initSvg();
             }
             for (const block of blocks) {
-                if (++steps % 25 === 0) await yieldToEditor();
+                await yieldToEditor();
                 block.render(false);
             }
         }
@@ -263,7 +266,7 @@ export async function renderBlockPreview({container, model, getScratch, vm, sign
         restoreMain();
         cancelled();
         surface.style.removeProperty('content-visibility');
-        surface.style.visibility = 'visible';
+        surface.style.removeProperty('opacity');
     } catch (cause) {
         cleanup();
         throw cause;
