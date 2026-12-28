@@ -92,8 +92,9 @@ export async function renderBlockPreview({container, model, getScratch, vm, sign
     const number = ++serial, prefix = `twpe_preview_${number}_`;
     const surface = doc.createElement('div');
     surface.className = 'twpe-yaml-block-surface';
-    // Keep layout measurable without painting intermediate, disconnected blocks between chunks.
-    surface.style.cssText = 'position:relative;width:100%;height:100%;min-width:180px;background:white;visibility:hidden;';
+    // Keep layout measurable without painting intermediate, disconnected blocks between chunks. Hidden blocks would
+    // still be laid out and prepared for painting at every yield, so the browser also skips the contents until the end.
+    surface.style.cssText = 'position:relative;width:100%;height:100%;min-width:180px;background:white;visibility:hidden;content-visibility:hidden;';
     surface.dataset.twpeBlockPreview = String(number);
     const summary = doc.createElement('pre');
     summary.className = 'twpe-yaml-preview-accessible';
@@ -186,7 +187,6 @@ export async function renderBlockPreview({container, model, getScratch, vm, sign
             if (data.mutation && typeof block.domToMutation === 'function') block.domToMutation(mutationNode(data.mutation));
             setFields(block, data.fields);
             if (data.shadow) block.setShadow(true);
-            block.initSvg();
         }
         function literal(value: unknown) {
             if (!Array.isArray(value)) fail('Invalid preview literal.');
@@ -195,7 +195,7 @@ export async function renderBlockPreview({container, model, getScratch, vm, sign
             if (!numeric && type !== 10 && type !== 9) fail('The preview contains an unsupported literal.');
             const block = workspace!.newBlock(numeric ? 'math_number' : type === 9 ? 'colour_picker' : 'text');
             block.setFieldValue(String(value[1] ?? ''), numeric ? 'NUM' : type === 9 ? 'COLOUR' : 'TEXT');
-            block.setShadow(true); block.setEditable(false); block.setMovable(false); block.setDeletable(false); block.initSvg(); block.render();
+            block.setShadow(true); block.setEditable(false); block.setMovable(false); block.setDeletable(false);
             return block;
         }
         function edge(input: unknown) {
@@ -227,16 +227,33 @@ export async function renderBlockPreview({container, model, getScratch, vm, sign
                 block.nextConnection.connect(next.previousConnection);
             }
             visiting.delete(id); visited.add(id);
-            block.render();
             return block;
         }
+        // Connect every block before drawing any, as ScratchBlocks does when it loads a project. Connecting drawn blocks
+        // registers the position of every connection below them again, which grows with the square of their number.
+        // Nothing can be dragged or connected here, so the connections stay hidden and are never registered.
+        async function draw(root: HostObject) {
+            root.setConnectionsHidden?.(true);
+            const blocks: HostObject[] = root.getDescendants(false).reverse();
+            for (const block of blocks) {
+                if (++steps % 25 === 0) await yieldToEditor();
+                block.initSvg();
+            }
+            for (const block of blocks) {
+                if (++steps % 25 === 0) await yieldToEditor();
+                block.render(false);
+            }
+        }
+        const roots: HostObject[] = [];
+        for (const id of model.rootIds) roots.push(await connect(id));
+        for (const [id, block, data] of made) if (!visited.has(id)) {if (!data.shadow) fail('The preview contains unreachable blocks.');block.dispose(false);}
         let y = 28;
-        for (const id of model.rootIds) {
-            const block = await connect(id), xy = block.getRelativeToSurfaceXY();
+        for (const block of roots) {
+            await draw(block);
+            const xy = block.getRelativeToSurfaceXY();
             block.moveBy(28 - xy.x, y - xy.y);
             y += block.getHeightWidth().height + 40;
         }
-        for (const [id, block, data] of made) if (!visited.has(id)) {if (!data.shadow) fail('The preview contains unreachable blocks.');block.dispose(false);}
         B.svgResize(workspace);
         const bounds = workspace!.getBlocksBoundingBox();
         const width = surface.clientWidth || 800;
@@ -245,6 +262,7 @@ export async function renderBlockPreview({container, model, getScratch, vm, sign
         workspace!.scrollbar?.set(bounds.x * workspace!.scale - metrics.contentLeft - 24, bounds.y * workspace!.scale - metrics.contentTop - 24);
         restoreMain();
         cancelled();
+        surface.style.removeProperty('content-visibility');
         surface.style.visibility = 'visible';
     } catch (cause) {
         cleanup();
