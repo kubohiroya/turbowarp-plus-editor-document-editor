@@ -1290,6 +1290,7 @@ export function mountYamlEditor({
             if (request?.replacement) reveal(request);
             return {
               requestClose: editor.requestClose,
+              isDirty: editor.isDirty,
               dispose() {
                 if (panelPreviews.get(key(reference)) === reveal) panelPreviews.delete(key(reference));
                 editor.dispose();
@@ -1682,8 +1683,9 @@ export function mountYamlEditor({
       await readWorkcopy(generation, owner);
     });
   };
+  const isDirty = () => hasWork() || commitLocked;
   const protectDraft = (event: BeforeUnloadEvent) => {
-    if (!hasWork() && !commitLocked) return;
+    if (!isDirty()) return;
     event.preventDefault();
     event.returnValue = "";
   };
@@ -1731,6 +1733,8 @@ export function mountYamlEditor({
     dialog,
     ready,
     requestClose,
+    /** Whether closing now would lose something. A host that can close the window of a docked editor asks first. */
+    isDirty,
     getPanelRequest,
     getSearchableYamlDocuments: () => disposed ? [] : readSearchableYamlDocuments(vm, registry, readReference),
     openYamlPreview: (reference: DocumentReference, range: YamlPreviewRange) => requestYamlPreview(reference, {range}),
