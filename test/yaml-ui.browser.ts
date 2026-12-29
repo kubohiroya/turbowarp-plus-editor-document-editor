@@ -1032,6 +1032,46 @@ test("Save preparation failure retains the selection and Cancel during preparati
   }
 });
 
+test("the block preview keeps its size while Save reports its progress, then follows the dialog again", async () => {
+  // Tall enough for the preview to fill the space that the message takes.
+  const page = await browser.newPage({ viewport: { width: 1280, height: 1000 } });
+  await readyPage(page);
+  await open(page);
+  await selectConversion(page);
+  // The loading message also takes space, so measure after it has gone.
+  await page.waitForFunction(() => !document.querySelector<HTMLButtonElement>(".twpe-yaml-save")!.disabled);
+  await page.evaluate(async () => {
+    const preview = document.querySelector<HTMLElement>(".twpe-yaml-block-preview")!;
+    const sizes: string[] = (window.fixture.previewSizes = []);
+    new ResizeObserver(() => sizes.push(`${preview.clientWidth}x${preview.clientHeight}`)).observe(preview);
+    await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+    window.fixture.delayRepresentationPrepare = true;
+    window.fixture.failRepresentationPrepare = true;
+  });
+  await saveConversion(page);
+  await page.waitForFunction(() => typeof window.fixture.resolveRepresentationPrepare === "function");
+  await page.waitForTimeout(50);
+  const measure = () => page.evaluate(() => {
+    const content = document.querySelector<HTMLElement>(".twpe-yaml-content")!;
+    return {
+      sizes: window.fixture.previewSizes.length,
+      status: document.querySelector(".twpe-yaml-content [role=status]:not(:empty)")!.textContent,
+      scrollbars: content.offsetWidth - content.clientWidth + content.offsetHeight - content.clientHeight,
+      style: document.querySelector(".twpe-yaml-block-preview")!.getAttribute("style") || content.getAttribute("style") || "",
+    };
+  });
+  const during = await measure();
+  assert.equal(during.sizes, 1, "the message must not resize the preview");
+  assert.ok(during.status, "the message is shown");
+  assert.equal(during.scrollbars, 0);
+  await page.evaluate(() => window.fixture.resolveRepresentationPrepare());
+  await dialog(page).getByRole("alert").filter({ hasText: "Invalid block structure" }).waitFor();
+  assert.equal((await measure()).style, "");
+  await cancel(page).click();
+  await closed(page);
+  await page.close();
+});
+
 test("a conversion capability removed before or during Save cannot execute a hidden stale request", async () => {
   for (const phase of ["refresh", "before-save", "during-prepare"]) {
     const page = await browser.newPage();
