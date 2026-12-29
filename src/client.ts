@@ -1466,6 +1466,24 @@ export function mountYamlEditor({
     )
       void saveRepresentation(requested.projectCount);
   });
+  /**
+   * Keeps the block preview at its size while messages come and go around it. A new size makes the
+   * browser lay out every block again, which holds back the first sign that a conversion started.
+   */
+  function holdPreviewSize() {
+    if (blockPreview.hidden) return () => {};
+    const { width, height } = blockPreview.getBoundingClientRect();
+    const scrolls = content.scrollHeight > content.clientHeight;
+    Object.assign(blockPreview.style, {
+      boxSizing: "border-box", flex: "none", width: `${width}px`, height: `${height}px`,
+    });
+    // The message may push the preview past the edge; do not flash a scrollbar for that.
+    if (!scrolls) content.style.overflow = "hidden";
+    return () => {
+      for (const name of ["box-sizing", "flex", "width", "height"]) blockPreview.style.removeProperty(name);
+      content.style.removeProperty("overflow");
+    };
+  }
   async function saveRepresentation(projectCount?: number) {
     if (pending || !conversionRequest || !adapter || !displayedPreviewMatches())
       return;
@@ -1480,11 +1498,13 @@ export function mountYamlEditor({
       return;
     }
     let commitStarted = false;
+    const releasePreviewSize = holdPreviewSize();
     pending = true;
     error.textContent = "";
     showStatus(text.preparingConversion);
     render();
     if (!conversionRequest) {
+      releasePreviewSize();
       pending = false;
       render();
       return;
@@ -1547,6 +1567,7 @@ export function mountYamlEditor({
         showError(cause, text.saveFailed);
       }
     } finally {
+      releasePreviewSize();
       if (!disposed && epoch === generation) {
         converting = false;
         pending = false;
