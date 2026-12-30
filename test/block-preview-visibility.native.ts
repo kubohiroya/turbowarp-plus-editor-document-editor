@@ -132,7 +132,8 @@ test('native preview stays invisible until layout completes and cancelled render
                     const complete = await render(false);
                     const cancelled = await render(true);
                     // One long script: drawing it must not register again every block already connected below each new one.
-                    const size = 400, index = B.ConnectionDB.prototype, add = index.addConnection;
+                    // A script this long also crashed Chrome 159 while content-visibility hid it.
+                    const size = 1200, index = B.ConnectionDB.prototype, add = index.addConnection;
                     let additions = 0, yields = 0;
                     const setTimer = window.setTimeout;
                     window.setTimeout = ((...args: Parameters<typeof setTimer>) => {
@@ -151,11 +152,14 @@ test('native preview stays invisible until layout completes and cancelled render
                             model: {
                                 source: '', rootIds: ['row0'],
                                 blockDefinitions: [{opcode: 'fixture_row', text: 'row [VALUE]', blockType: 'command',
-                                    arguments: {VALUE: {type: 'string'}}}, ...model.blockDefinitions],
+                                    arguments: {VALUE: {type: 'string'}}}, {opcode: 'fixture_loop', text: 'loop [VALUE]', blockType: 'command',
+                                    branchCount: 1, arguments: {VALUE: {type: 'string'}}}, ...model.blockDefinitions],
                                 blocks: Object.fromEntries(Array.from({length: size}, (_, index) => [[`row${index}`, {
-                                    opcode: 'fixture_row', fields: {}, inputs: {VALUE: [2, `value${index}`]},
+                                    opcode: index === size - 1 ? 'fixture_loop' : 'fixture_row', fields: {},
+                                    inputs: {VALUE: [2, `value${index}`], ...(index === size - 1 ? {SUBSTACK: [2, 'inside']} : {})},
                                     next: index + 1 < size ? `row${index + 1}` : null
-                                }], [`value${index}`, {opcode: 'fixture_text', fields: {}, inputs: {}, next: null}]]).flat())
+                                }], [`value${index}`, {opcode: 'fixture_text', fields: {}, inputs: {}, next: null}]]).flat()
+                                    .concat([['inside', {opcode: 'fixture_step', fields: {}, inputs: {}, next: null}]]))
                             }
                         });
                         const surface = container.querySelector<HTMLElement>('[data-twpe-block-preview]')!;
@@ -164,7 +168,12 @@ test('native preview stays invisible until layout completes and cancelled render
                             const box = block.svgPath_.getBoundingClientRect();
                             rows.push({top: box.top, height: box.height, value: block.getInputTargetBlock('VALUE').id.replace(/^.*_/, '')});
                         }
-                        chain = {rows, yields, elapsed: performance.now() - started, additions, painted: getComputedStyle(surface).contentVisibility};
+                        // Scratch Blocks finds nothing to move when it draws the blocks again.
+                        const all = B.Workspace.getById(surface.dataset.workspaceId).getTopBlocks(false)[0].getDescendants(false).reverse();
+                        const places = () => all.map((block: HostObject) => block.getSvgRoot().getAttribute('transform')).join();
+                        const placed = places();
+                        for (const block of all) block.render(false);
+                        chain = {kept: placed === places(), count: all.length, rows, yields, elapsed: performance.now() - started, additions, painted: getComputedStyle(surface).contentVisibility};
                         handle.dispose();
                     } finally { index.addConnection = add; window.setTimeout = setTimer; }
                     return {
@@ -188,9 +197,10 @@ test('native preview stays invisible until layout completes and cancelled render
             assert(result.cancelled.frames.length > 0);
             assert.deepEqual(result.cancelled.frames.filter(frame => frame.visible), []);
             assert.equal(result.cancelled.remaining, 0);
+            assert.deepEqual([result.chain.kept, result.chain.count], [true, 2401]);
             const {rows, yields, elapsed, additions, painted} = result.chain;
             assert.equal(painted, 'visible', 'The browser paints the completed workspace.');
-            assert.deepEqual(rows.map(row => row.value), Array.from({length: 400}, (_, index) => `value${index}`));
+            assert.deepEqual(rows.map(row => row.value), Array.from({length: 1200}, (_, index) => `value${index}`));
             for (let index = 1; index < rows.length; index++) {
                 assert(rows[index].top > rows[index - 1].top && rows[index].top <= rows[index - 1].top + rows[index - 1].height + 1,
                     `Row ${index} must follow the row above it.`);
