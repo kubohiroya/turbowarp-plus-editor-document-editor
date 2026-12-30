@@ -67,6 +67,39 @@ export function compilePreviewDefinition(definition: unknown, alias: string, men
     return json;
 }
 
+/** Disposes a workspace that is out of the document, a few blocks at a time while the Editor is idle. */
+function disposeLater(B: HostObject, workspace: HostObject, win: Window, restoreMain: () => void) {
+    // A drawn block draws its parent again when it is taken out, and the workspace measures itself.
+    workspace.setResizesEnabled?.(false);
+    for (const block of workspace.getAllBlocks()) block.rendered = false;
+    const later = () => {
+        if (win.requestIdleCallback) win.requestIdleCallback(step, {timeout: 1000});
+        else win.setTimeout(step, 30);
+    };
+    const step = () => {
+        const until = win.performance.now() + 8;
+        B.Events.disable();
+        try {
+            let tops: HostObject[];
+            while ((tops = workspace.getTopBlocks(false)).length) {
+                for (const block of tops) {
+                    // From the top down, so that no block has to look up its place through others.
+                    for (const child of [...block.getChildren(false)]) child.unplug();
+                    block.dispose(false);
+                    if (win.performance.now() > until) { later(); return; }
+                }
+            }
+            // This also closes the menu or the text field that is open in the Editor.
+            if (B.WidgetDiv?.isVisible?.() || B.DropDownDiv?.isVisible?.()) { win.setTimeout(later, 500); return; }
+            workspace.dispose();
+        } finally {
+            restoreMain();
+            B.Events.enable();
+        }
+    };
+    later();
+}
+
 /** Render a provider's plain block graph without changing the live workspace or VM. */
 export async function renderBlockPreview({container, model, getScratch, vm, signal}: {container: HTMLElement; model: HostObject; getScratch?: () => ScratchHost | undefined; vm: HostObject; signal?: AbortSignal}) {
     if (!container?.ownerDocument || !record(model?.blocks) || !Array.isArray(model.rootIds) || !model.rootIds.length) fail('The owner did not provide a block preview graph.');
@@ -111,14 +144,11 @@ export async function renderBlockPreview({container, model, getScratch, vm, sign
         if (disposed) return;
         disposed = true;
         observer?.disconnect();
-        // The blocks go one by one. Out of the document that does not disturb the Editor.
         surface.remove(); summary.remove();
-        B.Events.disable();
-        try { workspace?.dispose(); } finally {
-            restoreMain();
-            for (const alias of registered) delete B.Blocks[alias];
-            B.Events.enable();
-        }
+        for (const alias of registered) delete B.Blocks[alias];
+        restoreMain();
+        // Thousands of blocks take long to dispose, and nobody sees them any more. Do not keep the Editor waiting for it.
+        if (workspace) disposeLater(B, workspace, win, restoreMain);
     };
     // Every yield lets the browser draw a frame of the whole Editor, so yield by elapsed time, not by block.
     let resumed = win.performance.now();

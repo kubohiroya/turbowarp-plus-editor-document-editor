@@ -145,7 +145,7 @@ test('native preview stays invisible until layout completes and cancelled render
                         additions++;
                         return add.apply(this, args);
                     };
-                    let chain;
+                    let chain, closed: HostObject | undefined;
                     try {
                         const handle = await renderBlockPreview({
                             container, getScratch: () => ({gui: {getBlockly: async () => B}}), vm: {},
@@ -174,10 +174,27 @@ test('native preview stays invisible until layout completes and cancelled render
                         const placed = places();
                         for (const block of all) block.render(false);
                         chain = {kept: placed === places(), count: all.length, rows, yields, elapsed: performance.now() - started, additions, painted: getComputedStyle(surface).contentVisibility};
+                        // Closing it takes the blocks apart later, and never closes a menu that is open in the Editor.
+                        const id = surface.dataset.workspaceId, workspace = B.Workspace.getById(id);
+                        const until = async (done: () => boolean) => {
+                            for (let left = 500; !done(); left--) {
+                                if (!left) throw new Error('The closed preview was not disposed.');
+                                await new Promise(resolve => setTimer(resolve, 20));
+                            }
+                        };
+                        let menuClosed = false;
+                        B.WidgetDiv.show({}, false, () => {menuClosed = true;});
                         handle.dispose();
+                        closed = {blocks: workspace.getAllBlocks().length, connected: surface.isConnected, main: B.getMainWorkspace() === main} as HostObject;
+                        await until(() => !workspace.getAllBlocks().length);
+                        await new Promise(resolve => setTimer(resolve, 100));
+                        closed.keptMenu = !menuClosed;
+                        B.WidgetDiv.hide();
+                        await until(() => !B.Workspace.getById(id));
+                        closed.events = B.Events.isEnabled();
                     } finally { index.addConnection = add; window.setTimeout = setTimer; }
                     return {
-                        complete, cancelled, chain, mainUnchanged: B.getMainWorkspace() === main,
+                        complete, cancelled, chain, closed, mainUnchanged: B.getMainWorkspace() === main,
                         definitionsUnchanged: JSON.stringify(Object.keys(B.Blocks).sort()) ===
                             JSON.stringify(originalDefinitions)
                     };
@@ -198,6 +215,7 @@ test('native preview stays invisible until layout completes and cancelled render
             assert.deepEqual(result.cancelled.frames.filter(frame => frame.visible), []);
             assert.equal(result.cancelled.remaining, 0);
             assert.deepEqual([result.chain.kept, result.chain.count], [true, 2401]);
+            assert.deepEqual(result.closed, {blocks: 2401, connected: false, main: true, keptMenu: true, events: true});
             const {rows, yields, elapsed, additions, painted} = result.chain;
             assert.equal(painted, 'visible', 'The browser paints the completed workspace.');
             assert.deepEqual(rows.map(row => row.value), Array.from({length: 1200}, (_, index) => `value${index}`));
