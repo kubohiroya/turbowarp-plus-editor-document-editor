@@ -92,10 +92,9 @@ export async function renderBlockPreview({container, model, getScratch, vm, sign
     const number = ++serial, prefix = `twpe_preview_${number}_`;
     const surface = doc.createElement('div');
     surface.className = 'twpe-yaml-block-surface';
-    // Keep layout measurable without painting intermediate, disconnected blocks between chunks. The browser skips the
-    // contents until the end, so it does not lay them out at every yield. Neither property is inherited: revealing the
-    // surface does not style thousands of blocks a second time, as `visibility` would.
-    surface.style.cssText = 'position:relative;width:100%;height:100%;min-width:180px;background:white;opacity:0;content-visibility:hidden;';
+    // Keep layout measurable without painting intermediate, disconnected blocks between chunks. It is not inherited:
+    // revealing the surface does not style thousands of blocks a second time, as `visibility` would.
+    surface.style.cssText = 'position:relative;width:100%;height:100%;min-width:180px;background:white;opacity:0;contain:strict;';
     surface.dataset.twpeBlockPreview = String(number);
     const summary = doc.createElement('pre');
     summary.className = 'twpe-yaml-preview-accessible';
@@ -112,13 +111,14 @@ export async function renderBlockPreview({container, model, getScratch, vm, sign
         if (disposed) return;
         disposed = true;
         observer?.disconnect();
+        // The blocks go one by one. Out of the document that does not disturb the Editor.
+        surface.remove(); summary.remove();
         B.Events.disable();
         try { workspace?.dispose(); } finally {
             restoreMain();
             for (const alias of registered) delete B.Blocks[alias];
             B.Events.enable();
         }
-        surface.remove(); summary.remove();
     };
     // Every yield lets the browser draw a frame of the whole Editor, so yield by elapsed time, not by block.
     let resumed = win.performance.now();
@@ -127,9 +127,12 @@ export async function renderBlockPreview({container, model, getScratch, vm, sign
         B.Events.enable();
         try {
             restoreMain();
+            // The frame need not lay out the blocks. Only the frame: Chrome 159 crashes when Scratch Blocks measures a
+            // text in a long script hidden this way.
+            surface.style.setProperty('content-visibility', 'hidden');
             await new Promise<void>(resolve => win.setTimeout(resolve, 0));
             cancelled();
-        } finally { B.Events.disable(); resumed = win.performance.now(); }
+        } finally { surface.style.removeProperty('content-visibility'); B.Events.disable(); resumed = win.performance.now(); }
     };
     B.Events.disable();
     try {
@@ -242,9 +245,19 @@ export async function renderBlockPreview({container, model, getScratch, vm, sign
                 await yieldToEditor();
                 block.initSvg();
             }
+            // Rendering a block also looks up its place through all blocks above it and moves all blocks below it,
+            // which again grows with the square of their number. Each block is placed once below instead.
             for (const block of blocks) {
                 await yieldToEditor();
+                block.renderMoveConnections_ = () => {};
                 block.render(false);
+            }
+            for (const block of blocks) {
+                delete block.renderMoveConnections_;
+                const held = block.outputConnection || block.previousConnection, holder = held?.targetConnection;
+                if (!holder) continue;
+                const x = holder.offsetInBlock_.x - held.offsetInBlock_.x, y = holder.offsetInBlock_.y - held.offsetInBlock_.y;
+                if (x || y) block.getSvgRoot().setAttribute('transform', `translate(${x},${y})`);
             }
         }
         const roots: HostObject[] = [];
@@ -265,7 +278,7 @@ export async function renderBlockPreview({container, model, getScratch, vm, sign
         workspace!.scrollbar?.set(bounds.x * workspace!.scale - metrics.contentLeft - 24, bounds.y * workspace!.scale - metrics.contentTop - 24);
         restoreMain();
         cancelled();
-        surface.style.removeProperty('content-visibility');
+        surface.style.removeProperty('contain');
         surface.style.removeProperty('opacity');
     } catch (cause) {
         cleanup();
