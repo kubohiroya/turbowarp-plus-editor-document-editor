@@ -40,3 +40,9 @@ test('Webpack 4 adapter preserves the host config and applies to each compilatio
         fileURLToPath(import.meta.resolve('@kubohiroya/turbowarp-document-data/composition')));
     assert(adapted.module.rules[0].include.length > 1);
 });
+
+// In a large project, a descendant after `:has()` with an attribute or `:not()` costs the browser several milliseconds
+// each time anything is added anywhere in the editor.
+test('the save button asks its group only for a class', () => {
+    assert.deepEqual([...documentEditorStyles.matchAll(/:has\(([^{]*)\)\s+[^{]*\{/gu)].map(match => match[1]), ['> .twpe-yaml-conversion-scope']);
+});
