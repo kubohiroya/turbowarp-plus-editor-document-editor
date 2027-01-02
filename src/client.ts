@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-import type {CompanionConfig, Disposable, DocumentAdapter, DocumentEditorOptions, DocumentReference, DocumentSnapshot, ExternalSession, HostWindow, PreviewAttempt, PreviewReady, RepresentationOption, YamlPreviewRange} from './types.ts';
+import type {CompanionConfig, Disposable, DocumentAdapter, DocumentEditorOptions, DocumentReference, DocumentSnapshot, ExternalSession, HostWindow, PreviewReady, RepresentationOption, YamlPreviewRange} from './types.ts';
 import { createEmbeddedYamlDocument } from "./document.ts";
+import { saveConversion, saveSource } from "./document-save.ts";
+import { createPreviewSession } from "./preview-session.ts";
 import { renderBlockPreview } from "./block-preview.ts";
 import { focusDocumentReference } from "./focus-document.ts";
 import { canReachCompanion } from "./companion-origin.ts";
@@ -463,12 +465,7 @@ export function mountYamlEditor({
     actionStatus = "",
     sourceLocationDraft: {kind: 'embedded-file' | 'url'; url?: string} | null = null,
     preparedSourceLocation: Awaited<ReturnType<NonNullable<DocumentAdapter['prepareDataSource']>>> | null = null;
-  let previewGeneration = 0,
-    previewAttempt: PreviewAttempt | null = null,
-    previewReady: PreviewReady | null = null,
-    previewHandle: Disposable | null = null,
-    previewAbort: AbortController | null = null,
-    previewPending = false;
+  const previews = createPreviewSession(() => ({owner: adapter, snapshot, kind: selectedRepresentation}));
   let optionReferences = new Map<string, DocumentReference>(),
     representationOptions = new Map<string, RepresentationOption>();
   let previewRequest: YamlPreviewRequest | undefined;
@@ -518,45 +515,23 @@ export function mountYamlEditor({
   function current(generation: number, owner = adapter) {
     return !disposed && epoch === generation && adapter === owner;
   }
-  function displayedPreviewMatches() {
-    return Boolean(
-      previewReady &&
-      !previewPending &&
-      previewReady.owner === adapter &&
-      previewReady.snapshot === snapshot &&
-      previewReady.kind === selectedRepresentation,
-    );
-  }
-  function samePreviewAttempt() {
-    return (
-      previewAttempt?.owner === adapter &&
-      previewAttempt.snapshot === snapshot &&
-      previewAttempt.kind === selectedRepresentation
-    );
-  }
   function resetPreview() {
-    previewGeneration++;
-    previewAbort?.abort();
-    previewAbort = null;
-    previewHandle?.dispose();
-    previewHandle = null;
-    previewReady = null;
-    previewAttempt = null;
-    previewPending = false;
+    previews.reset();
     blockPreview.replaceChildren();
   }
   /**
    * Playback moves actors after capture, which the owner reports as a changed project. Then try once
    * more from a new baseline, but only while the document is still the one on screen.
    */
-  async function withCurrentProject<T>(owner: DocumentAdapter, run: (snapshot: DocumentSnapshot) => Promise<T>, shown?: PreviewReady | null): Promise<T> {
+  async function withCurrentProject<T>(owner: DocumentAdapter, run: (snapshot: DocumentSnapshot) => Promise<T>, shown?: PreviewReady | null,
+    valid?: () => boolean): Promise<T> {
     const previous = snapshot!;
     try {
       return await run(previous);
     } catch (cause) {
       if (
         typeof cause !== "object" || cause === null || !("code" in cause) || cause.code !== "PROJECT_CONFLICT" ||
-        adapter !== owner || snapshot !== previous
+        adapter !== owner || snapshot !== previous || (valid && !valid())
       ) throw cause;
       const next = owner.capture();
       if (next.source !== previous.source || next.sourceName !== previous.sourceName)
@@ -565,38 +540,22 @@ export function mountYamlEditor({
         // The blocks themselves may have been edited: save only what the preview showed.
         const model = await owner.previewRepresentation?.(next, { kind: shown.kind });
         if (model?.source !== shown.source) throw new Error(text.sourceChanged);
-        if (adapter !== owner || snapshot !== previous) throw cause;
+        if (adapter !== owner || snapshot !== previous || (valid && !valid())) throw cause;
       }
-      if (previewAttempt?.snapshot === previous) previewAttempt.snapshot = next;
-      if (previewReady?.snapshot === previous) previewReady.snapshot = next;
+      previews.renew(previous, next);
       snapshot = next;
       return run(next);
     }
   }
   async function loadPreview() {
-    if (!adapter || !snapshot) return;
-    const generation = epoch,
-      owner = adapter,
-      kind = selectedRepresentation,
-      token = ++previewGeneration;
-    let baseline = snapshot!;
-    if (!kind) return;
-    previewAbort?.abort();
-    const controller = new AbortController();
-    previewAbort = controller;
-    previewHandle?.dispose();
-    previewHandle = null;
+    if (!adapter || !snapshot || !selectedRepresentation) return;
+    const owner = adapter, kind = selectedRepresentation;
+    let baseline = snapshot;
+    const attempt = previews.start({owner, snapshot, kind});
+    const valid = attempt.current;
     blockPreview.replaceChildren();
     if (kind === "source") preview.value = "";
-    previewAttempt = { owner, snapshot: baseline!, kind };
-    previewReady = null;
-    previewPending = true;
     render();
-    const valid = () =>
-      current(generation, owner) &&
-      snapshot === baseline &&
-      selectedRepresentation === kind &&
-      previewGeneration === token;
     try {
       // Paint the selected tab and loading state before invoking an owner conversion.
       await new Promise<void>((resolve) => {
@@ -616,7 +575,7 @@ export function mountYamlEditor({
                 : await withCurrentProject(owner, (renewed) => {
                     baseline = renewed;
                     return owner.previewRepresentation!(renewed, { kind });
-                  })
+                  }, null, valid)
               : kind === "source" &&
                   (metadata()?.activeRepresentation || "source") === "source"
                 ? { kind, source: baseline.source }
@@ -633,28 +592,23 @@ export function mountYamlEditor({
       if (!valid()) return;
       if (!model || model.kind !== kind || typeof model.source !== "string")
         throw new Error("The owner did not provide a preview for this format.");
-      if (kind === "source") preview.value = model.source;
-      else {
+      if (kind === "source") {
+        preview.value = model.source;
+        attempt.publish(model.source);
+      } else {
         const handle = await renderBlockPreview({
           container: blockPreview,
           model,
           getScratch: getScratch || (() => win.Scratch),
           vm,
-            signal: controller.signal,
+          signal: attempt.signal,
         });
-        if (!valid()) {
-          handle?.dispose();
-          return;
-        }
-        previewHandle = handle;
+        attempt.publish(model.source, handle);
       }
-      if (!valid()) return;
-      previewReady = { owner, snapshot: baseline!, kind, source: model.source };
     } catch (cause) {
       if (valid()) showError(cause);
     } finally {
-      if (valid()) {
-        previewPending = false;
+      if (attempt.finish()) {
         render();
         applyPreviewRange();
       }
@@ -724,9 +678,9 @@ export function mountYamlEditor({
   }
   /** Block edits the document does not hold yet. Switching applies them, so it asks first. */
   function hasUnappliedBlocks() {
-    if ((metadata()?.activeRepresentation || "source") === "source" || !snapshot || !previewReady) return false;
+    if ((metadata()?.activeRepresentation || "source") === "source" || !snapshot || !previews.ready) return false;
     const lines = (source: string) => source.replace(/\r\n?/g, "\n");
-    return lines(previewReady.source) !== lines(snapshot.source);
+    return lines(previews.ready.source) !== lines(snapshot.source);
   }
   function projectConversion(listed = entries(), entry = metadata()) {
     if (!entry || conversionRequest?.direction !== "from-source" || externalFile ||
@@ -864,7 +818,7 @@ export function mountYamlEditor({
       !availability.available ||
       (externalFile && draft === null) ||
       (!hasWork() && Boolean(error.textContent)) ||
-      !displayedPreviewMatches() ||
+      !previews.displayed() ||
       (Boolean(sourceLocationDraft) && !preparedSourceLocation);
     representationOptions = formatOptions(entry);
     if (!selectedRepresentation) selectedRepresentation = active;
@@ -954,12 +908,12 @@ export function mountYamlEditor({
     externalHint.hidden = !session;
     preview.readOnly = !docked || pending || !availability.available || Boolean(session) ||
       Boolean(sourceLocationDraft) || entry?.dataSource?.kind === "url" ||
-      active !== "source" || selectedRepresentation !== "source" || !displayedPreviewMatches();
+      active !== "source" || selectedRepresentation !== "source" || !previews.displayed();
     preview.setAttribute("aria-label", entry?.format === "json" ? text.rawJSON : text.rawYAML);
     sourcePreview.hidden = selectedRepresentation !== "source";
     preview.hidden = selectedRepresentation !== "source";
     blockPreview.hidden = selectedRepresentation === "source";
-    previewLoading.hidden = !previewPending;
+    previewLoading.hidden = !previews.pending;
     editButton.disabled ||= selectedRepresentation !== "source";
     const editReason = externalFile || !companionChecked || !availability.available || session ||
         sourceLocationDraft || entry?.dataSource?.kind === "url" ? ""
@@ -981,7 +935,7 @@ export function mountYamlEditor({
       status.textContent = actionStatus;
     status.hidden = !status.textContent;
     hatEntry?.refresh();
-    if (adapter && snapshot && !pending && !samePreviewAttempt())
+    if (adapter && snapshot && !pending && !previews.attempted())
       void loadPreview();
   }
   async function request(route: string, options: RequestInit = {}) {
@@ -1167,9 +1121,9 @@ export function mountYamlEditor({
     confirmationCancel.focus();
   }
   function editSource() {
-    if (preview.readOnly || !previewReady || !snapshot) return;
+    if (preview.readOnly || !previews.ready || !snapshot) return;
     draft = preview.value === snapshot.source.replace(/\r\n?/g, "\n") ? null : preview.value;
-    previewReady.source = draft ?? snapshot.source;
+    previews.ready.source = draft ?? snapshot.source;
     error.textContent = "";
     showStatus(text.ready);
     render();
@@ -1182,7 +1136,7 @@ export function mountYamlEditor({
     const entry = metadata();
     return Boolean(!disposed && dialog.open && !pending && !session && !sourceLocationDraft && !conversionRequest &&
       embeddedYaml(entry) && (!entry?.activeRepresentation || entry.activeRepresentation === "source") &&
-      selectedRepresentation === "source" && displayedPreviewMatches() && inspect().available);
+      selectedRepresentation === "source" && previews.displayed() && inspect().available);
   }
   function transferJSON(source: string) {
     return JSON.stringify({format: "turbowarp-yaml", version: 1, source});
@@ -1199,27 +1153,27 @@ export function mountYamlEditor({
       }
       if (new TextEncoder().encode(value.source).byteLength > 4194304) throw new Error(text.tooLarge);
       await owner.prepare(saved, value.source);
-      if (!current(generation, owner) || !previewReady) return;
+      if (!current(generation, owner) || !previews.ready) return;
       draft = value.source === saved.source ? null : value.source;
-      previewReady.source = draft ?? saved.source;
-      preview.value = previewReady.source;
+      previews.ready.source = draft ?? saved.source;
+      preview.value = previews.ready.source;
       showStatus(text.ready);
     });
   }
   if (projectTransfer && copyTransfer && pasteTransfer) {
     copyTransfer.addEventListener("click", () => {
-      if (!canTransfer() || !previewReady) return;
-      const source = previewReady.source;
+      if (!canTransfer() || !previews.ready) return;
+      const source = previews.ready.source;
       void projectTransfer.copy(transferJSON(source), source).catch(cause => showError(cause));
     });
     pasteTransfer.addEventListener("click", () => importTransfer(() => projectTransfer.read()));
     copyTransfer.addEventListener("dragstart", event => {
-      if (!event.isTrusted || !canTransfer() || !previewReady || !event.dataTransfer) {
+      if (!event.isTrusted || !canTransfer() || !previews.ready || !event.dataTransfer) {
         event.preventDefault();
         return;
       }
       try {
-        projectTransfer.drag(event.dataTransfer, transferJSON(previewReady.source));
+        projectTransfer.drag(event.dataTransfer, transferJSON(previews.ready.source));
       } catch (cause) {
         event.preventDefault();
         showError(cause);
@@ -1245,18 +1199,18 @@ export function mountYamlEditor({
     });
   }
   function applyPreviewRange() {
-    if (!previewRequest || selectedRepresentation !== "source" || !displayedPreviewMatches()) return;
+    if (!previewRequest || selectedRepresentation !== "source" || !previews.displayed()) return;
     const {range, replacement} = previewRequest;
     previewRequest = undefined;
     if (replacement) {
-      const changed = replaceYamlSourceRange(previewReady!.source, range, replacement.source, replacement.text);
+      const changed = replaceYamlSourceRange(previews.ready!.source, range, replacement.source, replacement.text);
       if (hasWork() || changed === undefined) {
         showError(new Error(japanese ? "YAML が変更されています。もう一度検索してください。" :
           "The YAML has changed. Search again before replacing."));
         return;
       }
-      draft = changed === previewReady!.source ? null : changed;
-      previewReady!.source = changed;
+      draft = changed === previews.ready!.source ? null : changed;
+      previews.ready!.source = changed;
       preview.value = changed;
       showStatus(japanese ? "置換内容を確認し、保存してください。" : "Review the replacement and save it.");
       render();
@@ -1398,10 +1352,9 @@ export function mountYamlEditor({
     )
       throw new Error(text.tooLarge);
     draft = saved.source;
-    previewGeneration++;
-    previewAttempt = { owner, snapshot: snapshot!, kind: "source" };
-    previewPending = false;
-    previewReady = { owner, snapshot: snapshot!, kind: "source", source: draft! };
+    const attempt = previews.start({owner, snapshot: snapshot!, kind: "source"});
+    attempt.publish(draft!);
+    attempt.finish();
     preview.value = draft!;
     if (typeof saved.revision === "number") session!.revision = saved.revision;
     return saved.source;
@@ -1485,7 +1438,7 @@ export function mountYamlEditor({
     };
   }
   async function saveRepresentation(projectCount?: number) {
-    if (pending || !conversionRequest || !adapter || !displayedPreviewMatches())
+    if (pending || !conversionRequest || !adapter || !previews.displayed())
       return;
     const generation = epoch,
       owner = adapter,
@@ -1497,7 +1450,6 @@ export function mountYamlEditor({
       showError(new Error(text.conversionUnavailable));
       return;
     }
-    let commitStarted = false;
     const releasePreviewSize = holdPreviewSize();
     pending = true;
     error.textContent = "";
@@ -1510,33 +1462,42 @@ export function mountYamlEditor({
       return;
     }
     try {
-      const prepared = await withCurrentProject(owner, (renewed) =>
-        owner.prepareRepresentation!(renewed, requested), previewReady);
-      if (!current(generation, owner)) return;
-      const capability = formatOptions().get(selectedRepresentation!);
-      const latestBatch = batch && projectConversion();
-      if (
-        !conversionRequest ||
-        !capability ||
-        capability.available === false ||
-        JSON.stringify(capability.request) !== JSON.stringify(singleRequest) ||
-        (latestBatch?.count ?? undefined) !== projectCount
-      )
-        throw new Error(text.conversionUnavailable);
-      if (
-        !prepared ||
-        typeof prepared.summary !== "string" ||
-        !prepared.summary
-      )
-        throw new Error("The owner did not provide a conversion summary.");
-      commitStarted = true;
-      commitLocked = true;
-      converting = true;
-      showStatus(text.saving);
-      render();
-      closeDialog();
-      await owner.commitRepresentation!(snapshot!, prepared);
-      if (!current(generation, owner)) return;
+      const result = await saveConversion({
+        request: singleRequest, count: projectCount, unavailable: text.conversionUnavailable,
+        current: () => current(generation, owner),
+        prepare: () => withCurrentProject(owner, renewed =>
+          owner.prepareRepresentation!(renewed, requested), previews.ready),
+        check: () => ({
+          capability: conversionRequest ? formatOptions().get(selectedRepresentation!) : undefined,
+          count: batch ? projectConversion()?.count : undefined,
+        }),
+        lock() {
+          commitLocked = true;
+          converting = true;
+          showStatus(text.saving);
+          render();
+          closeDialog();
+        },
+        commit: prepared => owner.commitRepresentation!(snapshot!, prepared),
+      });
+      if (result.status === "cancelled") return;
+      if (result.status === "failed") {
+        conversionRequest = null;
+        try {
+          const next = createEmbeddedYamlDocument(vm, reference, registry);
+          owner.dispose();
+          adapter = next;
+          selected = reference;
+          capture();
+          if (result.retry) {
+            conversionRequest = result.retry;
+            selectedRepresentation = result.retry.direction === "to-source" ? "source" : result.retry.kind;
+          }
+        } catch {
+          /* Preserve the last preview when the owner cannot be resolved. */
+        }
+        throw result.cause;
+      }
       try {
         focusDocumentReference({ vm, registry, readReference, reference });
       } catch {
@@ -1545,24 +1506,6 @@ export function mountYamlEditor({
       finishSaved();
     } catch (cause) {
       if (!disposed && epoch === generation) {
-        if (commitStarted) {
-          // A failed load may consume its candidate and roll back to a fresh project.
-          conversionRequest = null;
-          try {
-            const next = createEmbeddedYamlDocument(vm, reference, registry);
-            owner.dispose();
-            adapter = next;
-            selected = reference;
-            capture();
-            if (typeof cause === 'object' && cause !== null && 'rollbackSucceeded' in cause && cause.rollbackSucceeded === true) {
-              conversionRequest = singleRequest;
-              selectedRepresentation =
-                singleRequest.direction === "to-source" ? "source" : singleRequest.kind;
-            }
-          } catch {
-            /* Preserve the last preview when the owner cannot be resolved. */
-          }
-        }
         showStatus(text.saveFailed);
         showError(cause, text.saveFailed);
       }
@@ -1633,7 +1576,7 @@ export function mountYamlEditor({
       return;
     }
     if (conversionRequest) {
-      if (pending || confirmation.open || !displayedPreviewMatches()) return;
+      if (pending || confirmation.open || !previews.displayed()) return;
       const target = formatOptions().get(selectedRepresentation!);
       if (!target || target.available === false) {
         render();
@@ -1644,7 +1587,7 @@ export function mountYamlEditor({
       return;
     }
     if (!session) {
-      if (!displayedPreviewMatches()) return;
+      if (!previews.displayed()) return;
       void operate(async (generation, owner) => {
         const active = metadata()?.activeRepresentation || "source";
         if (active === "source") {
@@ -1653,11 +1596,10 @@ export function mountYamlEditor({
           const saveSnapshot = owner.capture();
           if (saveSnapshot.source !== snapshot!.source || saveSnapshot.sourceName !== snapshot!.sourceName)
             throw new Error(text.sourceChanged);
-          const prepared = await owner.prepare(saveSnapshot, previewReady!.source);
-          if (!current(generation, owner)) return;
-          commitLocked = true;
-          render();
-          await owner.commit(saveSnapshot, prepared);
+          await saveSource(owner, saveSnapshot, previews.ready!.source, {
+            current: () => current(generation, owner),
+            lock() {commitLocked = true; render();},
+          });
         } else {
           if (
             typeof owner.prepareRepresentation !== "function" ||
@@ -1667,7 +1609,7 @@ export function mountYamlEditor({
           const prepared = await withCurrentProject(owner, (renewed) => owner.prepareRepresentation!(renewed, {
             kind: active,
             direction: "from-source",
-          }), previewReady);
+          }), previews.ready);
           if (!current(generation, owner)) return;
           commitLocked = true;
           converting = true;
@@ -1690,12 +1632,11 @@ export function mountYamlEditor({
       showStatus(text.saving);
       const source = await readWorkcopy(generation, owner);
       if (!current(generation, owner) || source === null) return;
-      const prepared = await owner.prepare(snapshot!, source);
-      if (!current(generation, owner)) return;
-      commitLocked = true;
-      render();
-      await owner.commit(snapshot!, prepared);
-      if (current(generation, owner)) finishSaved();
+      const saved = await saveSource(owner, snapshot!, source, {
+        current: () => current(generation, owner),
+        lock() {commitLocked = true; render();},
+      });
+      if (saved) finishSaved();
     }, text.saveFailed);
   });
   const refreshExternalPreview = () => {
@@ -1781,8 +1722,8 @@ export function mountYamlEditor({
       hasConversionRequest: Boolean(conversionRequest),
       selectedRepresentation,
       confirmationOpen: confirmation.open,
-      previewPending,
-      previewKind: displayedPreviewMatches() ? previewReady!.kind : null,
+      previewPending: previews.pending,
+      previewKind: previews.displayed() ? previews.ready!.kind : null,
       available: inspect().available,
     }),
     dispose() {
