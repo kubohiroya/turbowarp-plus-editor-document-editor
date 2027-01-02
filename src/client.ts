@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import type {CompanionConfig, Disposable, DocumentAdapter, DocumentEditorOptions, DocumentReference, DocumentSnapshot, ExternalSession, HostWindow, PreviewReady, RepresentationOption, YamlPreviewRange} from './types.ts';
 import { createEmbeddedYamlDocument } from "./document.ts";
+import { saveConversion, saveSource } from "./document-save.ts";
 import { createPreviewSession } from "./preview-session.ts";
 import { renderBlockPreview } from "./block-preview.ts";
 import { focusDocumentReference } from "./focus-document.ts";
@@ -1449,7 +1450,6 @@ export function mountYamlEditor({
       showError(new Error(text.conversionUnavailable));
       return;
     }
-    let commitStarted = false;
     const releasePreviewSize = holdPreviewSize();
     pending = true;
     error.textContent = "";
@@ -1462,33 +1462,42 @@ export function mountYamlEditor({
       return;
     }
     try {
-      const prepared = await withCurrentProject(owner, (renewed) =>
-        owner.prepareRepresentation!(renewed, requested), previews.ready);
-      if (!current(generation, owner)) return;
-      const capability = formatOptions().get(selectedRepresentation!);
-      const latestBatch = batch && projectConversion();
-      if (
-        !conversionRequest ||
-        !capability ||
-        capability.available === false ||
-        JSON.stringify(capability.request) !== JSON.stringify(singleRequest) ||
-        (latestBatch?.count ?? undefined) !== projectCount
-      )
-        throw new Error(text.conversionUnavailable);
-      if (
-        !prepared ||
-        typeof prepared.summary !== "string" ||
-        !prepared.summary
-      )
-        throw new Error("The owner did not provide a conversion summary.");
-      commitStarted = true;
-      commitLocked = true;
-      converting = true;
-      showStatus(text.saving);
-      render();
-      closeDialog();
-      await owner.commitRepresentation!(snapshot!, prepared);
-      if (!current(generation, owner)) return;
+      const result = await saveConversion({
+        request: singleRequest, count: projectCount, unavailable: text.conversionUnavailable,
+        current: () => current(generation, owner),
+        prepare: () => withCurrentProject(owner, renewed =>
+          owner.prepareRepresentation!(renewed, requested), previews.ready),
+        check: () => ({
+          capability: conversionRequest ? formatOptions().get(selectedRepresentation!) : undefined,
+          count: batch ? projectConversion()?.count : undefined,
+        }),
+        lock() {
+          commitLocked = true;
+          converting = true;
+          showStatus(text.saving);
+          render();
+          closeDialog();
+        },
+        commit: prepared => owner.commitRepresentation!(snapshot!, prepared),
+      });
+      if (result.status === "cancelled") return;
+      if (result.status === "failed") {
+        conversionRequest = null;
+        try {
+          const next = createEmbeddedYamlDocument(vm, reference, registry);
+          owner.dispose();
+          adapter = next;
+          selected = reference;
+          capture();
+          if (result.retry) {
+            conversionRequest = result.retry;
+            selectedRepresentation = result.retry.direction === "to-source" ? "source" : result.retry.kind;
+          }
+        } catch {
+          /* Preserve the last preview when the owner cannot be resolved. */
+        }
+        throw result.cause;
+      }
       try {
         focusDocumentReference({ vm, registry, readReference, reference });
       } catch {
@@ -1497,24 +1506,6 @@ export function mountYamlEditor({
       finishSaved();
     } catch (cause) {
       if (!disposed && epoch === generation) {
-        if (commitStarted) {
-          // A failed load may consume its candidate and roll back to a fresh project.
-          conversionRequest = null;
-          try {
-            const next = createEmbeddedYamlDocument(vm, reference, registry);
-            owner.dispose();
-            adapter = next;
-            selected = reference;
-            capture();
-            if (typeof cause === 'object' && cause !== null && 'rollbackSucceeded' in cause && cause.rollbackSucceeded === true) {
-              conversionRequest = singleRequest;
-              selectedRepresentation =
-                singleRequest.direction === "to-source" ? "source" : singleRequest.kind;
-            }
-          } catch {
-            /* Preserve the last preview when the owner cannot be resolved. */
-          }
-        }
         showStatus(text.saveFailed);
         showError(cause, text.saveFailed);
       }
@@ -1605,11 +1596,10 @@ export function mountYamlEditor({
           const saveSnapshot = owner.capture();
           if (saveSnapshot.source !== snapshot!.source || saveSnapshot.sourceName !== snapshot!.sourceName)
             throw new Error(text.sourceChanged);
-          const prepared = await owner.prepare(saveSnapshot, previews.ready!.source);
-          if (!current(generation, owner)) return;
-          commitLocked = true;
-          render();
-          await owner.commit(saveSnapshot, prepared);
+          await saveSource(owner, saveSnapshot, previews.ready!.source, {
+            current: () => current(generation, owner),
+            lock() {commitLocked = true; render();},
+          });
         } else {
           if (
             typeof owner.prepareRepresentation !== "function" ||
@@ -1642,12 +1632,11 @@ export function mountYamlEditor({
       showStatus(text.saving);
       const source = await readWorkcopy(generation, owner);
       if (!current(generation, owner) || source === null) return;
-      const prepared = await owner.prepare(snapshot!, source);
-      if (!current(generation, owner)) return;
-      commitLocked = true;
-      render();
-      await owner.commit(snapshot!, prepared);
-      if (current(generation, owner)) finishSaved();
+      const saved = await saveSource(owner, snapshot!, source, {
+        current: () => current(generation, owner),
+        lock() {commitLocked = true; render();},
+      });
+      if (saved) finishSaved();
     }, text.saveFailed);
   });
   const refreshExternalPreview = () => {
